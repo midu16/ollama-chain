@@ -1,0 +1,55 @@
+# Example OllamaWorkflow — the "customer-support-chain" from the roadmap.
+# Apply:  kubectl apply -f examples/workflow.yaml
+apiVersion: ai.midu.io/v1alpha1
+kind: OllamaWorkflow
+metadata:
+  name: customer-support-chain
+  namespace: ai
+  labels:
+    ai.midu.io/workload: customer-support
+spec:
+  infrastructure:
+    replicas: 2
+    hardwareTiers:
+      # Best accelerator first — the operator binds to the first tier with
+      # capacity and demotes down the list when it runs dry.
+      - name: amd-ryzen-ai
+        nodeSelector:
+          accelerator: amd-ryzen-ai
+        resources:
+          limits:
+            amd.com/gpu: 1
+            memory: 16Gi
+          requests:
+            amd.com/gpu: 1
+            memory: 8Gi
+      # CPU fallback for bursts / dev clusters.
+      - name: cpu-fallback
+        nodeSelector:
+          accelerator: ""
+        resources:
+          limits:
+            cpu: "4"
+            memory: 16Gi
+          requests:
+            cpu: "2"
+    chainContainerImage: quay.io/midu/ollama-chain:latest
+    modelStorage: 20Gi
+  models:
+    - name: llama3:8b-instruct-q4
+      source: registry.ollama.ai/library/llama3
+      tags: ["8b-instruct-q4"]
+    - name: nomic-embed-text
+      source: registry.ollama.ai/library/nomic-embed-text
+  chainTopology:
+    steps:
+      - id: step-1-embed
+        action: embed_document
+        model: nomic-embed-text
+      - id: step-2-summarize
+        action: generate_summary
+        model: llama3:8b-instruct-q4
+        dependsOn: [step-1-embed]
+        parameters:
+          temperature: "0.3"
+          max_tokens: "500"

@@ -21,6 +21,11 @@ dev = [
     "pytest>=8.0",
     "build>=1.0",
 ]
+otel = [
+    "opentelemetry-api>=1.24",
+    "opentelemetry-sdk>=1.24",
+    "opentelemetry-exporter-otlp-proto-grpc>=1.24",
+]
 
 [project.scripts]
 ollama-chain = "ollama_chain.cli:main"

@@ -1,0 +1,105 @@
+# Least-privilege RBAC: operator may manage only the AI API group plus the
+# exact core/Apps resources it creates. No cluster-wide list/watch.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ollama-chain-operator
+  namespace: ollama-chain-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ollama-chain-operator
+  namespace: ollama-chain-system
+rules:
+  - apiGroups: ["ai.midu.io"]
+    resources: ["ollamaworkflows", "ollamaworkflows/status", "ollamaworkflows/finalizers"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["services", "pods"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create", "update"]   # quay registry pull secrets only
+  - apiGroups: ["apps"]
+    resources: ["statefulsets"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ollama-chain-operator
+  namespace: ollama-chain-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ollama-chain-operator
+subjects:
+  - kind: ServiceAccount
+    name: ollama-chain-operator
+    namespace: ollama-chain-system
+---
+# Workflows are created in user namespaces; a second Role+Binding must be
+# installed there with the same rules. (Multi-tenant clusters: the operator
+# watches all namespaces but only acts inside its own + those explicitly
+# approved via the workflow's namespace.)
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ollama-chain-system
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ollama-chain-operator
+  namespace: ollama-chain-system
+  labels:
+    app: ollama-chain-operator
+spec:
+  replicas: 1            # raise to 2 with --leader-elect for HA
+  selector:
+    matchLabels:
+      app: ollama-chain-operator
+  template:
+    metadata:
+      labels:
+        app: ollama-chain-operator
+    spec:
+      serviceAccountName: ollama-chain-operator
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: operator
+          image: quay.io/midu/ollama-chain-operator:latest
+          args:
+            - --leader-elect=true
+          env:
+            - name: OLLAMA_CHAIN_IMAGE
+              value: quay.io/midu/ollama-chain:latest
+          ports:
+            - containerPort: 8443
+              name: metrics
+            - containerPort: 8081
+              name: health
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 256Mi
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health

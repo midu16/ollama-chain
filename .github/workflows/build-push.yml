@@ -1,0 +1,153 @@
+name: build-push
+
+# Builds, lints, tests, and pushes the ollama-chain image to Quay.io.
+# Designed for rootless Podman runners (container builds via buildah) and
+# GH-hosted runners (Docker).
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*.*.*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+  id-token: write     # reserved for Quay OIDC trust (no long-lived secret)
+
+env:
+  REGISTRY: quay.io
+  IMAGE_NAME: quay.io/midu/ollama-chain
+  GO_VERSION: "1.23"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint (ruff)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install ruff
+      - name: Ruff check
+        run: ruff check ollama_chain tests
+      - name: Ruff format check
+        run: ruff format --check ollama_chain tests
+
+  test:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -e ".[dev]"
+      - run: pytest tests -q --tb=short
+
+  operator:
+    name: Go operator build & vet
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: operator/go.sum
+      - name: go vet
+        working-directory: operator
+        run: go vet ./...
+      - name: go test
+        working-directory: operator
+        run: go test ./...
+      - name: Build controller binary
+        working-directory: operator
+        run: |
+          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" \
+            -o bin/ollama-chain-operator ./cmd/operator
+
+  build-push:
+    name: Build & push to Quay
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    needs: [lint, test, operator]
+    steps:
+      - uses: actions/checkout@v4
+
+      # Registry auth: Quay robot account (push-only, scoped to this repo).
+      # For stronger supply-chain posture, replace with Quay OIDC trust:
+      # configure a Quay trust policy accepting GitHub's OIDC issuer
+      # (https://token.actions.githubusercontent.com) for this repo, then
+      # use docker/login-action with login-username/login-password omitted
+      # and QUAY_OCI_TRUST enabled (no long-lived secret in GitHub).
+      - uses: docker/login-action@v3
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_ROBOT_USER }}
+          password: ${{ secrets.QUAY_ROBOT_TOKEN }}
+
+      - name: Compute image tag
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            TAG="$(date -u +%Y%m%d)-${GITHUB_SHA::12}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "ref=${TAG}" >> "$GITHUB_OUTPUT"
+          if [[ "${GITHUB_REF}" == refs/heads/main ]]; then
+            echo "tags=${{ env.IMAGE_NAME }}:${TAG},${{ env.IMAGE_NAME }}:latest" >> "$GITHUB_OUTPUT"
+          else
+            echo "tags=${{ env.IMAGE_NAME }}:${TAG}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.repository_url }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.ref }}
+          # Hardened builds: reproducible timestamps, no secrets leaked into
+          # the build, provenance + SBOM for supply-chain audit.
+          cache-from: type=gha,scope=main
+          cache-to: type=gha,mode=max,scope=main
+          provenance: true
+          sbom: true
+
+  # --- Operator image (Go binary, UBI-init) ----------------------------------
+  push-operator:
+    name: Build & push operator to Quay
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    needs: [lint, test, operator]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_ROBOT_USER }}
+          password: ${{ secrets.QUAY_ROBOT_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: ./operator
+          file: ./operator/Dockerfile
+          push: true
+          tags: |
+            quay.io/midu/ollama-chain-operator:${{ github.sha }}
+            quay.io/midu/ollama-chain-operator:latest
+          cache-from: type=gha,scope=operator
+          cache-to: type=gha,mode=max,scope=operator
+          provenance: true
+          sbom: true
