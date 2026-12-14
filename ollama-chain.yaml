@@ -1,0 +1,50 @@
+# ollama-chain.yaml — ollama-chain configuration
+#
+# The administrator pre-defines, per provider, exactly which models may be
+# used.  Only models declared here can be used by the server, the CLI, or any
+# internal workflow: auto-discovery of all local Ollama models is deprecated.
+#
+# Copy/adapt this file, then start the server:
+#   ollama-chain-server            # uses ollama-chain.yaml in the CWD
+#   ollama-chain-server --config /path/to/config.yaml --port 8080
+
+server:
+  # Bind address and port.  CLI flags --host / --port override these values.
+  host: 0.0.0.0
+  port: 8092
+
+  # HTTPS: every client->server conversation is served over TLS.
+  https: true
+
+  # Self-signed certificate (generated automatically on first start when
+  # missing).  Paths are relative to this config file's directory.
+  ssl_cert: certs/ollama-chain.crt
+  ssl_key: certs/ollama-chain.key
+
+providers:
+  colibri-egpu:
+    npm: "@ai-sdk/openai-compatible"
+    name: "Colibri iGPU (Heavy Architect)"
+    options:
+      baseURL: "http://localhost:8001/v1"
+    models:
+      "qwen3.6-colibri": { "name": "Qwen 3.6 COLIBRI" }
+
+  ollama-igpu:
+    npm: "@ai-sdk/openai-compatible"
+    name: "Ollama iGPU (Heavy Architect)"
+    options:
+      baseURL: "http://localhost:11434/v1"
+    models:
+      "qwen3.8:27b-mtp-q8_0": { "name": "Qwen 27B Q8 Heavy" }
+      "deepseek-r1:70b": { "name": "DeepSeek R1 70B" }
+      "qwen3.8:27b-mtp-bf16": { "name": "Qwen 27B BF16 Heavy" }
+
+  ollama-egpu:
+    npm: "@ai-sdk/openai-compatible"
+    name: "Ollama eGPU (Fast Coder)"
+    options:
+      baseURL: "http://localhost:11435/v1"
+    models:
+      "gemma4:12b": { "name": "Gemma4 12B Fast" }
+      "ornith-1.5:9b": { "name": "Ornith-1.5 9B Fast" }

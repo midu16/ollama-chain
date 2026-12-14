@@ -1,10 +1,14 @@
 """Shared utilities used by both chains and the agent."""
 
+import json
 import sys
 import time
+import urllib.request
 from functools import lru_cache
 
 import ollama as ollama_client
+
+from . import config as _config
 
 SOURCE_GUIDANCE = (
     "When making factual claims, reference authoritative public sources such as: "
@@ -62,6 +66,64 @@ def _load_technical_terms():
 # Ollama call helpers
 # ---------------------------------------------------------------------------
 
+def _chat_with_provider(
+    model: str,
+    messages: list[dict],
+    base_url: str,
+    keep_alive: str = _DEFAULT_KEEP_ALIVE,
+    options: dict | None = None,
+) -> dict:
+    """Chat against a single provider endpoint.
+
+    Endpoints whose base URL ends with ``/v1`` are treated as
+    OpenAI-compatible (``POST {base_url}/chat/completions``); anything else
+    is treated as an Ollama API endpoint via ``ollama.Client(host=...)``.
+    The return shape is normalised to ``{"message": {"content": ...}}`` so
+    callers do not need to know which backend answered.
+    """
+    base_url = base_url.rstrip("/")
+    if base_url.endswith("/v1"):
+        return _openai_chat_completions(model, messages, base_url, options)
+    client = ollama_client.Client(host=base_url)
+    kwargs: dict = {
+        "model": model,
+        "messages": messages,
+        "keep_alive": keep_alive,
+    }
+    if options:
+        kwargs["options"] = options
+    return client.chat(**kwargs)
+
+
+def _openai_chat_completions(
+    model: str,
+    messages: list[dict],
+    base_url: str,
+    options: dict | None = None,
+    timeout: int = 120,
+) -> dict:
+    """OpenAI-compatible chat (e.g. @ai-sdk/openai-compatible providers)."""
+    url = base_url + "/chat/completions"
+    payload: dict = {"model": model, "messages": messages, "stream": False}
+    if options:
+        payload.update(options)
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": "Bearer ollama-chain",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        body = json.loads(resp.read().decode("utf-8"))
+    choice = (body.get("choices") or [{}])[0]
+    message = choice.get("message", {}) or {}
+    return {"message": {"content": message.get("content", "") or ""}}
+
+
 def chat_with_retry(
     model: str,
     messages: list[dict],
@@ -69,11 +131,24 @@ def chat_with_retry(
     retries: int = MAX_RETRIES,
     keep_alive: str = _DEFAULT_KEEP_ALIVE,
     options: dict | None = None,
+    base_url: str | None = None,
 ) -> dict:
-    """Call ollama.chat with automatic retry on transient errors."""
+    """Call the configured provider for *model* with automatic retry.
+
+    When *base_url* is not given it is resolved from the configuration file
+    (the model's provider endpoint).  When neither is available, the local
+    Ollama daemon at the default address is used — the historical behaviour.
+    """
+    if base_url is None:
+        base_url = _config.base_url_for_model(None, model)
     last_err = None
     for attempt in range(1, retries + 1):
         try:
+            if base_url:
+                return _chat_with_provider(
+                    model, messages, base_url,
+                    keep_alive=keep_alive, options=options,
+                )
             kwargs: dict = {
                 "model": model,
                 "messages": messages,
@@ -141,6 +216,7 @@ def ask(
     model: str,
     thinking: bool = False,
     temperature: float | None = None,
+    base_url: str | None = None,
 ) -> str:
     """Send a prompt to an Ollama model and return the response text.
 
@@ -171,6 +247,7 @@ def ask(
         model=model,
         messages=[{"role": "user", "content": prompt}],
         options=options,
+        base_url=base_url,
     )
     content = response.get("message", {}).get("content", "")
     if "꽁" in content:

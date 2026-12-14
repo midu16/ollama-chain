@@ -32,6 +32,7 @@ import time as _time
 
 from aiohttp import web
 
+from . import config as config_mod
 from .chains import CLI_ONLY_MODES
 from .scheduler import Scheduler
 
@@ -180,6 +181,28 @@ async def submit_prompt(request: web.Request) -> web.Response:
         timeout = scheduler._default_job_timeout
     timeout = max(int(timeout), 60)
 
+    requested_model = data.get("model")
+    cfg = request.app.get("config")
+    if requested_model is not None:
+        requested_model = str(requested_model).strip()
+        if not requested_model:
+            requested_model = None
+        elif cfg is None:
+            logger.warning(
+                "Requested model '%s' but no config file loaded", requested_model,
+            )
+            raise web.HTTPBadRequest(
+                text="Model selection requires a configuration file (--config)"
+            )
+        elif not config_mod.is_configured_model(cfg, requested_model):
+            logger.warning(
+                "Rejected unconfigured model '%s' from %s", requested_model, request.remote,
+            )
+            raise web.HTTPBadRequest(
+                text=f"Model '{requested_model}' is not configured. "
+                f"See GET /api/providers for schedulable models."
+            )
+
     logger.info(
         "New prompt: mode=%s  web_search=%s  max_iter=%d  timeout=%ds  prompt=%.120s",
         mode, ws, max_iter, timeout, prompt,
@@ -187,6 +210,7 @@ async def submit_prompt(request: web.Request) -> web.Response:
 
     job = await scheduler.submit(
         prompt, mode, web_search=ws, max_iterations=max_iter, timeout=timeout,
+        requested_model=requested_model,
     )
     logger.info("Job %s queued (position %d)", job.id, scheduler.queue_position(job.id))
     return web.json_response(
@@ -354,20 +378,62 @@ async def cancel_job(request: web.Request) -> web.Response:
 
 
 async def list_models(request: web.Request) -> web.Response:
-    from .models import discover_models, model_names
+    """Deprecated model listing.
 
-    try:
-        models = discover_models()
-        names = model_names(models)
-    except SystemExit:
-        logger.error("Cannot reach Ollama (model discovery failed)")
-        return web.json_response({"models": [], "error": "Cannot reach Ollama"})
-    except Exception as e:
-        logger.error("Model discovery error: %s", e, exc_info=True)
-        return web.json_response({"models": [], "error": str(e)})
+    Auto-discovery of every local Ollama model is deprecated.  This endpoint
+    now falls back to the configuration description: only the models declared
+    under ``providers[*].models`` in the YAML config file are reported.
+    """
+    cfg = request.app.get("config")
+    if cfg is None:
+        return web.json_response(
+            {
+                "models": [],
+                "deprecated": True,
+                "error": "No configuration file loaded — model listing is disabled.",
+                "message": "Provide an ollama-chain.yaml (--config) declaring providers and models.",
+            },
+            status=503,
+        )
 
-    logger.debug("Models listed: %s", names)
-    return web.json_response({"models": names})
+    names = config_mod.configured_model_names(cfg)
+    logger.debug("Configured models listed: %s", names)
+    return web.json_response(
+        {
+            "models": names,
+            "deprecated": True,
+            "source": "config",
+            "message": (
+                "/api/models is deprecated. Only models declared in the "
+                "configuration file may be used. "
+                "See GET /api/providers for the full provider/model catalogue."
+            ),
+        }
+    )
+
+
+async def list_providers(request: web.Request) -> web.Response:
+    """Catalogue of configured providers and their schedulable models."""
+    cfg = request.app.get("config")
+    if cfg is None:
+        return web.json_response(
+            {
+                "providers": {},
+                "error": "No configuration file loaded.",
+                "message": "Provide an ollama-chain.yaml (--config).",
+            },
+            status=503,
+        )
+    data: dict[str, dict] = {}
+    for pid, provider in cfg.providers.items():
+        data[pid] = {
+            "name": provider.name,
+            "npm": provider.npm,
+            "baseURL": provider.base_url,
+            "models": {mid: mdef.name for mid, mdef in provider.models.items()},
+        }
+    logger.debug("Providers listed: %s", list(data))
+    return web.json_response({"providers": data})
 
 
 # ---------------------------------------------------------------------------
@@ -386,7 +452,9 @@ async def on_shutdown(app: web.Application) -> None:
 
 
 def create_app(max_concurrent: int = 1,
-               default_job_timeout: int = 600) -> web.Application:
+               default_job_timeout: int = 600,
+               config: config_mod.OllamaChainConfig | None = None
+               ) -> web.Application:
     global scheduler
     scheduler = Scheduler(
         max_concurrent=max_concurrent,
@@ -397,6 +465,7 @@ def create_app(max_concurrent: int = 1,
         middlewares=[cors_middleware, request_logging_middleware],
         client_max_size=_MAX_REQUEST_BODY,
     )
+    app["config"] = config
     app.on_startup.append(on_startup)
     app.on_shutdown.append(on_shutdown)
 
@@ -407,6 +476,7 @@ def create_app(max_concurrent: int = 1,
     app.router.add_patch("/api/prompt/{job_id}/timeout", extend_job_timeout)
     app.router.add_delete("/api/prompt/{job_id}", cancel_job)
     app.router.add_get("/api/models", list_models)
+    app.router.add_get("/api/providers", list_providers)
 
     return app
 
@@ -421,12 +491,20 @@ def main() -> None:
         description="Run the ollama-chain API server with memory-aware scheduling.",
     )
     parser.add_argument(
-        "--host", default="127.0.0.1",
-        help="Bind address (default: 127.0.0.1)",
+        "--config", default=config_mod.DEFAULT_CONFIG_PATH, metavar="PATH",
+        help=(
+            "YAML configuration file (default: ollama-chain.yaml). "
+            "Declares the listen port, HTTPS certificate and the providers/"
+            "models that may be used."
+        ),
     )
     parser.add_argument(
-        "--port", type=int, default=8585,
-        help="Listen port (default: 8585)",
+        "--host", default=None,
+        help="Bind address (default: value from config file, then 127.0.0.1)",
+    )
+    parser.add_argument(
+        "--port", type=int, default=None,
+        help="Listen port (default: value from config file, then 8585)",
     )
     parser.add_argument(
         "--max-concurrent", type=int, default=1,
@@ -447,22 +525,68 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    # --- Configuration: port, HTTPS certificate, providers and models ---
+    try:
+        config = config_mod.load_config(args.config)
+    except ValueError as exc:
+        print(f"[config] Error: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    config_path = config_mod.config_path()
+    if config_path:
+        # Inherited by scheduler subprocesses (python -m ollama_chain).
+        os.environ[config_mod.ENV_CONFIG_PATH] = str(config_path)
+
+    effective_host = args.host
+    effective_port = args.port
+    scheme = "http"
+    ssl_ctx = None
+    if config is not None:
+        if effective_host is None:
+            effective_host = config.server.host
+        if effective_port is None:
+            effective_port = config.server.port
+        if config.server.https:
+            ssl_ctx = config_mod.ensure_ssl_context(config)
+            scheme = "https"
+    if effective_host is None:
+        effective_host = "0.0.0.0"
+    if effective_port is None:
+        effective_port = 8585
+
     log_file = setup_logging(log_dir=args.log_dir)
 
     logger.info(
-        "ollama-chain API server starting on http://%s:%d",
-        args.host, args.port,
+        "ollama-chain API server starting on %s://%s:%d",
+        scheme, effective_host, effective_port,
     )
+    if config is not None:
+        logger.info("Configuration file: %s", config_path)
+        logger.info(
+            "Providers: %s  |  Schedulable models: %s",
+            ", ".join(config.providers),
+            ", ".join(config_mod.configured_model_names(config)),
+        )
+        if config.server.https:
+            logger.info("HTTPS enabled (cert: %s)", config.server.ssl_cert)
+    else:
+        logger.info(
+            "No configuration file found — running in legacy auto-discovery mode"
+        )
     logger.info("Max concurrent jobs: %d", args.max_concurrent)
     logger.info("Default job timeout: %ds", args.job_timeout)
     logger.info("Log file: %s (DEBUG level)", log_file)
 
-    app = create_app(max_concurrent=args.max_concurrent,
-                     default_job_timeout=args.job_timeout)
+    app = create_app(
+        max_concurrent=args.max_concurrent,
+        default_job_timeout=args.job_timeout,
+        config=config,
+    )
     web.run_app(
         app,
-        host=args.host,
-        port=args.port,
+        host=effective_host,
+        port=effective_port,
+        ssl_context=ssl_ctx,
         print=None,
         keepalive_timeout=75,
     )

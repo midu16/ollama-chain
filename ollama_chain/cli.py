@@ -3,9 +3,16 @@
 
 import argparse
 import gc
+import os
 import sys
 import time as _time
 
+from .config import (
+    ENV_CONFIG_PATH,
+    config_path,
+    configured_model_names,
+    load_config,
+)
 from .models import discover_models, ensure_memory_available, model_names, pick_models, list_models_table
 from .chains import CHAINS, chain_pcap, chain_k8s
 from .image import chain_image, discover_image_models, image_model_names
@@ -165,6 +172,12 @@ examples:
         help="Disable web search (fully offline mode)",
     )
     parser.add_argument(
+        "--model",
+        metavar="MODEL",
+        help="Force a single configured model (route/fast/strong modes). "
+             "Must be one of the models declared in the config file.",
+    )
+    parser.add_argument(
         "--fast-model",
         metavar="MODEL",
         help="Override which model is used for search query generation",
@@ -267,15 +280,62 @@ examples:
                 print(f"  {r.name}  ({size_kb:.1f} KB){raw_note}")
         sys.exit(0)
 
-    models = discover_models()
-    all_names = model_names(models)
+    # --- Configuration: the single source of truth for models/endpoints ---
+    config = load_config()
+    cfg_path = config_path()
+    if cfg_path:
+        os.environ[ENV_CONFIG_PATH] = str(cfg_path)  # inherited by subprocesses
+
+    if config:
+        all_names = configured_model_names(config)
+        if not all_names:
+            print(
+                "Error: configuration declares no models. "
+                "Declare models under providers[*].models in the config file.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        discovery_source = "config file"
+    else:
+        # Backward-compatible fallback: discover every local Ollama model.
+        # Deprecated once an ollama-chain.yaml is present.
+        models = discover_models()
+        all_names = model_names(models)
+        discovery_source = "Ollama daemon (auto-discovery)"
 
     ensure_memory_available(all_names)
 
+    requested_model = args.model
+    if requested_model and requested_model not in set(all_names):
+        print(
+            f"Error: --model '{requested_model}' is not a configured model. "
+            f"Declared models: {', '.join(all_names)}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    fast_override = requested_model or args.fast_model
+    if fast_override and fast_override not in set(all_names):
+        print(
+            f"Error: --fast-model '{fast_override}' is not a configured model. "
+            f"Declared models: {', '.join(all_names)}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
     if args.list_models:
-        print(list_models_table(models))
-        print(f"\n{len(models)} text model(s) available.")
-        print(f"Cascade order: {' → '.join(all_names)}")
+        if config:
+            print("=== Configured models (config file; auto-discovery deprecated) ===")
+            for pid, provider in config.providers.items():
+                print(f"  [{pid}] {provider.name}  ({provider.npm})")
+                print(f"      endpoint: {provider.base_url}")
+                for model_id, mdef in provider.models.items():
+                    print(f"      {model_id:<42} {mdef.name}")
+            print(f"\n{len(all_names)} model(s) declared and schedulable.")
+            print(f"Order: {' → '.join(all_names)}")
+        else:
+            print(list_models_table(models))
+            print(f"\n{len(models)} text model(s) available (auto-discovery).")
+            print(f"Cascade order: {' → '.join(all_names)}")
         img_models = discover_image_models()
         if img_models:
             print(f"\nImage generation models ({len(img_models)}):")
@@ -295,7 +355,8 @@ examples:
     search_label = "on" if use_search else "off"
 
     print(
-        f"Models ({len(all_names)}): {' → '.join(all_names)} | Web search: {search_label}",
+        f"Models ({len(all_names)}): {' → '.join(all_names)} | "
+        f"source: {discovery_source} | Web search: {search_label}",
         file=sys.stderr,
     )
 

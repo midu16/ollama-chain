@@ -40,6 +40,53 @@ User query
 - `tcpdump` or `tshark` for generating .pcap files (optional, pcap mode)
 - `oc` (OpenShift CLI) or `kubectl` for Kubernetes/OpenShift cluster analysis (optional, k8s mode)
 
+## Configuration (`ollama-chain.yaml`)
+
+The server is configured through a YAML file (`ollama-chain.yaml` in the CWD,
+or `--config <path>` / `OLLAMA_CHAIN_CONFIG`).  It is the single source of
+truth for the listen port, HTTPS, and the models that may be used — only
+declared models can be used; auto-discovery of all local Ollama models is
+deprecated.
+
+```yaml
+server:
+  host: 127.0.0.1
+  port: 8092          # CLI --port overrides this
+  https: true
+  ssl_cert: certs/ollama-chain.crt
+  ssl_key: certs/ollama-chain.key
+
+providers:
+  ollama-igpu:
+    npm: "@ai-sdk/openai-compatible"
+    name: "Ollama iGPU (Heavy Architect)"
+    options:
+      baseURL: "http://localhost:11434/v1"
+    models:
+      "deepseek-r1:70b": { "name": "DeepSeek R1 70B" }
+      "qwen3.8:27b-mtp-q8_0": { "name": "Qwen 27B Q8 Heavy" }
+  ollama-egpu:
+    npm: "@ai-sdk/openai-compatible"
+    name: "Ollama eGPU (Fast Coder)"
+    options:
+      baseURL: "http://localhost:11435/v1"
+    models:
+      "gemma4:12b": { "name": "Gemma4 12B Fast" }
+```
+
+When `https: true`, a self-signed TLS certificate is generated automatically
+on first start (or references the cert/key paths above) and **all** client
+↔ server communication is served over HTTPS.
+
+The API consumer picks a mode (and optionally a specific configured model via
+`"model"` in `/api/prompt` or `--model` on the CLI); nothing outside the
+declared models is ever used.
+
+```yaml
+# See ollama-chain.yaml for the full example with colibri-egpu, ollama-igpu
+# and ollama-egpu providers.
+```
+
 ## Installation
 
 ```bash

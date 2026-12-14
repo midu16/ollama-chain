@@ -22,7 +22,7 @@ WORKDIR /build
 COPY pyproject.toml README.md ./
 COPY ollama_chain ./ollama_chain
 RUN pip wheel --no-deps -w /wheels . \
-    && pip download ollama scapy ddgs aiohttp --dest /wheels
+    && pip download ollama scapy ddgs aiohttp PyYAML --dest /wheels
 
 # --- Runtime stage -----------------------------------------------------------
 FROM registry.access.redhat.com/ubi9/python-311:latest AS runtime
@@ -42,6 +42,9 @@ RUN dnf install -y --setopt=installweakdeps=False \
 
 WORKDIR /opt/app
 
+# Configuration file (declares port, HTTPS certificate, providers and models).
+COPY --chown=appuser:appuser ollama-chain.yaml ./
+
 # Install wheels as the non-root user so file ownership is correct.
 COPY --from=builder --chown=appuser:appuser /wheels ./wheels
 RUN pip install --no-cache-dir --no-index --find-links ./wheels \
@@ -50,6 +53,7 @@ RUN pip install --no-cache-dir --no-index --find-links ./wheels \
         ./wheels/scapy-*.whl \
         ./wheels/ddgs-*.whl \
         ./wheels/aiohttp-*.whl \
+        ./wheels/PyYAML-*.whl \
     && rm -rf ./wheels \
     && pip check \
     && chown -R appuser:appuser /opt/app /usr/local/lib/python3.11/site-packages
@@ -57,13 +61,14 @@ RUN pip install --no-cache-dir --no-index --find-links ./wheels \
 # Drop to least-privilege runtime identity. UBI appuser is non-root by design.
 USER 1001:0
 
-# Default to the HTTP job server; the CLI remains available for local runs.
-# The server binds to 0.0.0.0:8080 inside the pod/container.
-EXPOSE 8080
+# Default to the HTTPS job server; the CLI remains available for local runs.
+# The server binds to 0.0.0.0:8092 inside the pod/container over HTTPS.
+EXPOSE 8092
 
-# Liveness/readiness: the process is healthy while /healthz answers 200.
+# Liveness/readiness: the process is healthy while /api/health answers 200.
+# Self-signed certificate is trusted locally for the health check.
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
-    CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=2).status==200 else 1)" || exit 1
+    CMD python -c "import ssl,urllib.request,sys; ctx=ssl._create_unverified_context(); sys.exit(0 if urllib.request.urlopen('https://127.0.0.1:8092/api/health', timeout=2, context=ctx).status==200 else 1)" || exit 1
 
 ENTRYPOINT ["ollama-chain-server"]
-CMD ["--host", "0.0.0.0", "--port", "8080"]
+CMD ["--host", "0.0.0.0", "--port", "8092"]

@@ -61,6 +61,7 @@ class PromptJob:
     web_search: bool = True
     max_iterations: int = 15
     timeout: int = _DEFAULT_JOB_TIMEOUT
+    requested_model: str | None = None  # consumer-chosen, must be configured
     status: str = "queued"  # queued | running | completed | failed | cancelled | timed_out
     result: str | None = None
     error: str | None = None
@@ -84,6 +85,7 @@ class PromptJob:
             "started_at": self.started_at,
             "completed_at": self.completed_at,
             "timeout": self.timeout,
+            "requested_model": self.requested_model,
             "remaining_seconds": remaining,
         }
 
@@ -160,6 +162,7 @@ class Scheduler:
             web_search=kwargs.get("web_search", True),
             max_iterations=kwargs.get("max_iterations", 15),
             timeout=kwargs.get("timeout", self._default_job_timeout),
+            requested_model=kwargs.get("requested_model"),
         )
         self._jobs[job.id] = job
         self._insertion_order.append(job.id)
@@ -346,6 +349,8 @@ class Scheduler:
             args.append("--no-search")
         if job.mode == "agent":
             args.extend(["--max-iterations", str(job.max_iterations)])
+        if job.requested_model:
+            args.extend(["--model", job.requested_model])
         args.append(job.prompt)
 
         logger.info(
